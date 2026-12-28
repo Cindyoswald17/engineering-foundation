@@ -38,12 +38,24 @@ For a one page view of where a project stands and what to do next, run `"$eft" r
 
 1. **Detect** lists the workspace, projects and technology observations. Compare declared ranges, resolved versions and installed versions separately.
 2. **Audit** compares evidence against Community policy `eft.community@0.1.0`. Layer 1 focuses on code and architecture. Filters narrow what you see after full execution.
-3. **Plan** links gaps to recommendations. Use the scope and evidence to decide what to investigate or verify. EFT never applies the plan.
+3. **Plan** links gaps to recommendations. Use the scope and evidence to decide what to investigate or verify. `plan` never applies anything.
 
 ## Try safe apply (experimental)
 
-From a checkout, a separate command can add `strict` to a disposable copy of a project and put it
-back. The commands above still write nothing. Follow the
+A separate group of commands can add `strict` to a disposable copy of a project, say whether it took
+effect and put it back. The commands above still write nothing.
+
+```sh
+copy=/absolute/path/to/a/disposable/copy
+record=/absolute/path/to/a/record/folder
+"$eft" setup plan "$copy"
+"$eft" setup apply "$copy" --record "$record"
+"$eft" setup verify "$copy" --record "$record"
+"$eft" setup restore "$copy" --record "$record"
+```
+
+`apply` needs Linux ext4, a file named `.eft-disposable-copy` in the copy, and a person at a terminal.
+The record folder is outside the copy. From a checkout, follow the
 [five-minute walkthrough](docs/SAFE-APPLY-WALKTHROUGH.md), or see it catch a real template error in an
 [Angular project](docs/SAFE-APPLY-ANGULAR.md).
 
@@ -74,7 +86,7 @@ The 16 checks span code and architecture, lint/types/tests, verification declara
 
 ## Safety and support
 
-EFT reads bounded data. It never installs or executes target code, runs builds or tests, writes to the target, contacts a service during inspection, or follows instructions found there. Supply a real directory without symbolic path components. Do not use a tree being modified or a hostile mount environment. There is no atomic snapshot, hard memory or CPU isolation, or guaranteed immediate cancellation of synchronous work. Relative paths, identifiers and historical metadata may be sensitive. Sanitization cannot detect every secret.
+Inspection reads bounded data. It never installs or executes target code, runs builds or tests, writes to the target, contacts a service during inspection, or follows instructions found there. Supply a real directory without symbolic path components. Do not use a tree being modified or a hostile mount environment. There is no atomic snapshot, hard memory or CPU isolation, or guaranteed immediate cancellation of synchronous work. Relative paths, identifiers and historical metadata may be sensitive. Sanitization cannot detect every secret.
 
 Native macOS and Windows inspection is unsupported. Angular 17–21 coverage comes from selected version pairs and samples. Dynamic configs, unresolved inheritance, incomplete graphs, linked dependencies, Nx layouts and unsupported lockfiles can leave facts unknown. No universal Yarn, Bun or plugin support is implied.
 
@@ -94,7 +106,7 @@ corepack pnpm verify
 corepack pnpm package:check
 ```
 
-The development verification pipeline builds and tests EFT itself. The passive CLI has no verify, apply or setup command. Local EFT configuration remains deferred.
+The development verification pipeline builds and tests EFT itself. The passive commands never write. Only `setup apply` and `setup restore` do. Local EFT configuration remains deferred.
 
 This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. See [LICENSE](LICENSE). Unless otherwise indicated, this covers original project code, documentation, schemas, tests, examples, workflows and configuration. Third-party materials retain their licenses and notices. Project approvals apply to official project actions only. Recipients retain all rights granted by the applicable licenses.
 
