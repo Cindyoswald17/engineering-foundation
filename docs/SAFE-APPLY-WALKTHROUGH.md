@@ -38,15 +38,26 @@ corepack pnpm safe-apply apply /tmp/eft-demo --record /tmp/eft-record
 ```
 
 Read the three costs and type exactly what it asks. The original stays beside the file.
+It ends with what was verified: the file holds the change, and the policy is met.
 
-## 4. Put it back
+## 4. Check it again
+
+```sh
+corepack pnpm safe-apply verify /tmp/eft-demo --record /tmp/eft-record
+```
+
+It reads the copy again and writes nothing. Add `"strictNullChecks": false` to `tsconfig.json`
+and run it once more: the file no longer holds the change, and the policy is not met. Remove that
+line again before the next step, or `restore` leaves the file as it is.
+
+## 5. Put it back
 
 ```sh
 corepack pnpm safe-apply restore /tmp/eft-demo --record /tmp/eft-record
 ```
 
-Pick the change from the list. `tsconfig.json` returns byte for byte. Edit the file between steps
-3 and 4 and see that `restore` leaves your edit alone.
+Pick the change from the list. `tsconfig.json` returns byte for byte. Edit the file before this
+step and see that `restore` leaves your edit alone.
 
 ## Next
 

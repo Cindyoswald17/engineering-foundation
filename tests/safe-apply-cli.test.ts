@@ -15,6 +15,9 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { run, type Terminal } from '../packages/apply-cli/src/index.js'
+import { applyPlan } from '../packages/apply/src/index.js'
+import { createChangePlanner } from '../packages/assessment/src/index.js'
+import { createConsentDesk } from '../packages/core/src/index.js'
 import { checkFilesystem } from '../packages/infrastructure/src/writer.js'
 
 const created: string[] = []
@@ -312,5 +315,60 @@ describe.skipIf(process.platform !== 'linux')('safe-apply from the sources', () 
     const done = command(['apply', root, '--record', join(temporary(), 'record')], root)
     expect(done.status).toBe(1)
     expect(readFileSync(join(root, 'tsconfig.json'), 'utf8')).toBe(before)
+  })
+})
+
+describe.skipIf(!supported)('safe-apply verify', () => {
+  test('apply shows the three answers and verify repeats them without a terminal', async () => {
+    const root = copy()
+    const record = join(temporary(), 'record')
+    const applied = session()
+    expect(await run(['apply', root, '--record', record], applied.io)).toBe(0)
+    const answers =
+      /File holds the change: yes\n {4}Policy is met: yes \(quality\.type-safety[\s\S]*unknown -> compliant/u
+    expect(applied.text()).toMatch(answers)
+    const state = snapshot(root)
+    const again = session('', false)
+    expect(await run(['verify', root, '--record', record], again.io)).toBe(0)
+    expect(again.text()).toMatch(answers)
+    expect(again.questions).toEqual([])
+    expect(snapshot(root)).toEqual(state)
+    writeFileSync(
+      join(root, 'tsconfig.app.json'),
+      JSON.stringify({ extends: './tsconfig.json', compilerOptions: { strictNullChecks: false } })
+    )
+    const later = session()
+    expect(await run(['verify', root, '--record', record], later.io)).toBe(3)
+    expect(later.text()).toMatch(/File holds the change: yes\n {4}Policy is met: no/u)
+  })
+  test('does not report success for an attempt left unsettled', async () => {
+    const root = copy()
+    const record = join(temporary(), 'record')
+    const planner = createChangePlanner(session().io.domain())
+    const { plan } = await planner.plan({ root, eftVersion: '1.0.0' })
+    const desk = createConsentDesk()
+    const consent = await desk.grant(
+      plan,
+      plan.content.operations.map((o) => o.id)
+    )
+    await applyPlan(
+      { root, journal: record, presented: plan, consent, eftVersion: '1.0.0' },
+      {
+        planner,
+        desk,
+        at: (step): void => {
+          if (step === 'published') throw Error('interrupted')
+        }
+      }
+    )
+    const s = session()
+    expect(await run(['verify', root, '--record', record], s.io)).toBe(3)
+    expect(s.text()).toMatch(/recorded as indeterminate[\s\S]*File holds the change: yes[\s\S]*Run restore/u)
+  })
+  test('refuses without a record, and asks for one', async () => {
+    const s = session()
+    expect(await run(['verify', copy(), '--record', join(temporary(), 'none')], s.io)).toBe(1)
+    expect(s.text()).toContain('No applied change of this project is recorded there.')
+    expect(await run(['verify', '.'], session().io)).toBe(2)
   })
 })
