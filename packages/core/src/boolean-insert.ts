@@ -194,6 +194,8 @@ interface Insert {
   readonly bytes: Uint8Array
   /** The caller found that more than one project uses this file. */
   readonly shared: boolean
+  /** The caller found that every configuration this solution file points to inherits it. */
+  readonly covered?: boolean
 }
 
 /** The bytes the effect stands for, derived again from the file as it is now. */
@@ -201,7 +203,9 @@ export async function insertedBytes(
   effect: Extract<Effect, { kind: 'insert-boolean' }>,
   bytes: Uint8Array
 ): Promise<Uint8Array> {
-  const { proposal, result } = await analyse({ path: effect.path, key: effect.key, bytes, shared: false })
+  // Who else uses the file is for the planner, which the writer runs again before this.
+  const input = { path: effect.path, key: effect.key, bytes, shared: false, covered: true }
+  const { proposal, result } = await analyse(input)
   const derived = proposal.effect
   if (!result || derived?.beforeDigest !== effect.beforeDigest || derived.afterDigest !== effect.afterDigest)
     throw Error('effect-does-not-match-file')
@@ -252,19 +256,22 @@ async function analyse(input: Insert): Promise<{ proposal: InsertProposal; resul
   if (parentName === 'angularCompilerOptions' && own(options, 'fullTemplateTypeCheck') === false)
     return { proposal: stop('contrary', 'contrary-value') }
   const inherits = own(document, 'extends') !== undefined
+  const empty = (value: unknown): boolean => Array.isArray(value) && !value.length
+  const include = own(document, 'include')
+  // Such a file compiles nothing itself, so what it says counts only if the others inherit it.
+  const uncovered =
+    !input.covered && empty(own(document, 'files')) && (include === undefined || empty(include))
   if (current === true) {
     // A base can still turn a member off under a local group flag.
     if (inherits && !settingMembers[key].every((member) => own(options, member) === true))
       return { proposal: stop('unknown', 'inherited-configuration') }
+    if (uncovered) return { proposal: stop('unknown', 'solution-configuration') }
     return { proposal: stop('satisfied', null, !shared) }
   }
   if (current !== undefined) return { proposal: stop('contrary', 'contrary-value') }
   // What the file inherits is not visible here, so absence proves nothing.
   if (inherits) return { proposal: stop('unknown', 'inherited-configuration') }
-  const empty = (value: unknown): boolean => Array.isArray(value) && !value.length
-  const include = own(document, 'include')
-  if (empty(own(document, 'files')) && (include === undefined || empty(include)))
-    return { proposal: stop('unknown', 'solution-configuration') }
+  if (uncovered) return { proposal: stop('unknown', 'solution-configuration') }
   const open = found.objects.get(parentName)
   if (open === undefined) return { proposal: stop('absent', 'missing-parent-object') }
   if (shared) return { proposal: stop('absent', 'shared-file') }

@@ -194,6 +194,59 @@ describe('planning from a real project', () => {
     const lock = { lockfileVersion: 3, packages: { '': {}, 'node_modules/typescript': { version: '6.0.3' } } }
     expect(paths(await plan(project({ 'package-lock.json': lock })))).toEqual([])
   })
+  const solution = (references: unknown, more: Files = {}): Files => ({
+    'tsconfig.json': JSON.stringify({ compilerOptions: { a: 1 }, files: [], references }, null, 2),
+    'tsconfig.app.json': heir({}),
+    'tsconfig.spec.json': heir({}),
+    ...more
+  })
+  const both = [{ path: './tsconfig.app.json' }, { path: 'tsconfig.spec.json' }]
+  test('proposes on a solution file that every referenced configuration extends', async () => {
+    expect(paths(await plan(project(solution(both))))).toEqual(['tsconfig.json'])
+  })
+  test.each<[string, Files]>([
+    ['there are no references', solution(undefined)],
+    ['the references are empty', solution([])],
+    ['one does not extend it', solution(both, { 'tsconfig.spec.json': { compilerOptions: {} } })],
+    [
+      'one is a directory',
+      solution([{ path: './app' }], { 'app/tsconfig.json': heir({}, '../tsconfig.json') })
+    ],
+    [
+      'a referenced file points to one that does not extend it',
+      solution(both, {
+        'tsconfig.app.json': { extends: './tsconfig.json', references: [{ path: './tsconfig.lib.json' }] },
+        'tsconfig.lib.json': { compilerOptions: {} }
+      })
+    ],
+    [
+      'a build tool uses one that does not extend it',
+      solution(both, {
+        'angular.json': {
+          version: 1,
+          projects: { a: { root: '', architect: { x: { options: { tsConfig: 'tsconfig.worker.json' } } } } }
+        },
+        'tsconfig.worker.json': { include: ['worker'] }
+      })
+    ],
+    ['one is missing', solution([...both, { path: './tsconfig.e2e.json' }])],
+    ['one is not a path', solution([...both, {}])],
+    ['one points to itself', solution([...both, { path: './tsconfig.json' }])],
+    ['one turns the setting off', solution(both, { 'tsconfig.spec.json': heir({ strict: false }) })]
+  ])('leaves a solution file alone when %s', async (_name, files) => {
+    expect(paths(await plan(project(files)))).toEqual([])
+  })
+  test('does not call a solution file satisfied when a referenced one misses the setting', async () => {
+    const root = JSON.stringify({
+      compilerOptions: { strict: true },
+      files: [],
+      references: [{ path: './tsconfig.app.json' }]
+    })
+    const result = await plan(
+      project({ 'tsconfig.json': root, 'tsconfig.app.json': { compilerOptions: {} } })
+    )
+    expect(strict(result)).toEqual(['investigation-required'])
+  })
   test('proposes on a configuration that has comments', async () => {
     const config = '/* x */\n{\n  "compilerOptions": {\n    // y\n    "a": 1\n  }\n}'
     expect(paths(await plan(project({ 'tsconfig.json': config })))).toEqual(['tsconfig.json'])
