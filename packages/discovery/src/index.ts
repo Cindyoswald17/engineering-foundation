@@ -22,6 +22,14 @@ function file(dir: string, name: string): string {
 }
 
 const unreadLocks = { matches: (name: string): boolean => /^(yarn\.lock|bun\.lockb?)$/.test(name), skip: [] }
+// Documents in formats that are not read, so that the report does not say they are missing.
+const unreadDocuments = {
+  matches: (name: string): boolean =>
+    /^readme(?!.*\.([cm]?[jt]sx?|json)$)([._-][a-z0-9]+)*$/i.test(name) ||
+    /(architecture|arquitetura)[^/]*\.(mdx|markdown|rst|adoc|asciidoc|txt|org|pdf|png|jpe?g|svg|drawio|html)$/i.test(name) ||
+    /^(architecture|arquitetura)$/i.test(name),
+  skip: []
+}
 
 const indexed = new WeakMap<Snapshot, Map<string, string[]>>()
 
@@ -122,7 +130,7 @@ export function discover(root: string): Discovery {
 
 export function inventory(root: string, audit = true): Snapshot {
   // Lock files that are not read are still recorded as present; they are no ecosystem of their own.
-  return snapshot(root, names, detectors.map(d => d.dependency), audit, [...ecosystems, unreadLocks])
+  return snapshot(root, names, detectors.map(d => d.dependency), audit, [...ecosystems, unreadLocks, unreadDocuments])
 }
 
 export function identify(data: Snapshot): Discovery {
