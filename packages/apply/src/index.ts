@@ -13,6 +13,23 @@ import {
 import { disposableMarker } from './marker.js'
 
 export { disposableMarker }
+
+/**
+ * Says why applying would be refused, before anyone is asked to consent. It may create the
+ * record folder, which is outside the tree. The executor checks everything again.
+ */
+export function preflight(root: string, record: string): void {
+  checkFilesystem(root)
+  if (!hasMarker(root, disposableMarker)) throw Error('not-a-disposable-copy')
+  let unresolved: number
+  try {
+    unresolved = openJournal(record, root).unresolved().length
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    throw Error('journal-parent-missing', { cause: error })
+  }
+  if (unresolved) throw Error('unresolved-attempt')
+}
 export {
   inspectRestore,
   restore,
