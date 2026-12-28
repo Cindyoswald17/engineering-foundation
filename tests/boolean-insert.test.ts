@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { describe, expect, test } from 'vitest'
-import { composeChanges, proposeBooleanInsert } from '../packages/core/src/index.js'
+import { composeChanges, insertedBytes, proposeBooleanInsert } from '../packages/core/src/index.js'
 
 const encode = (text: string): Uint8Array => new TextEncoder().encode(text)
 const propose = (
@@ -46,7 +46,20 @@ describe('boolean insert', () => {
     ['inherited settings', '{"extends":"x","compilerOptions":{}}', 'unknown', 'inherited-configuration'],
     ['solution file', '{"files":[],"compilerOptions":{}}', 'unknown', 'solution-configuration'],
     ['duplicate key', '{"compilerOptions":{},"compilerOptions":{}}', 'unknown', 'duplicate-key'],
-    ['comments', '{\n // x\n "compilerOptions":{}}', 'unreadable', 'not-strict-json'],
+    ['an unfinished comment', '{\n "compilerOptions":{}} /* x', 'unreadable', 'not-json'],
+    ['a line separator in a comment', '{\n //\u2028"a":1\n "compilerOptions":{}}', 'unreadable', 'not-json'],
+    [
+      'only a comment in the object',
+      '{\n "compilerOptions": {\n // x\n }\n}',
+      'absent',
+      'unsupported-layout'
+    ],
+    [
+      'a comment before the first member',
+      '{\n "compilerOptions": {\n /* x */ "a": 1\n }\n}',
+      'absent',
+      'unsupported-layout'
+    ],
     ['byte order mark', '\uFEFF{}', 'unreadable', 'byte-order-mark'],
     ['deep nesting', '['.repeat(80) + ']'.repeat(80), 'unknown', 'missing-parent-object'],
     ['deep member', '{"a":' + '['.repeat(80) + ']'.repeat(80) + '}', 'unreadable', 'too-deep'],
@@ -122,5 +135,52 @@ describe('boolean insert', () => {
       }
     ])
     expect(plan.operations.map((o) => o.effect)).toEqual([effect])
+  })
+})
+
+describe('comments', () => {
+  const inserted = async (text: string): Promise<string | null> => {
+    const proposal = await propose(text)
+    if (!proposal.effect) return null
+    const bytes = await insertedBytes(proposal.effect, encode(text))
+    return new TextDecoder().decode(bytes)
+  }
+  const line = '    "strict": true,'
+  test.each([
+    ['above the file', '/* a: https://x */\n{\n  "compilerOptions": {|\n    "a": "//b /* c"\n  }\n}\n'],
+    ['after the brace', '{\n  "compilerOptions": { // why|\n    "a": 1\n  }\n}'],
+    ['over several lines after the brace', '{\n  "compilerOptions": { /* why\n  */|\n    "a": 1\n  }\n}'],
+    ['above the first member', '{\n  "compilerOptions": {|\n    // about a\n    "a": 1\n  }\n}'],
+    [
+      'naming the setting',
+      '{\n  // "strict": false\n  "compilerOptions": {|\n    "a": 1 /* "strict": false */\n  }\n}'
+    ]
+  ])('adds one line and keeps every other byte: %s', async (_, marked) => {
+    const [before, after] = marked.split('|') as [string, string]
+    expect(await inserted(before + after)).toBe(before + '\n' + line + after)
+  })
+  test('stays fast with many comments and many line breaks inside one', async () => {
+    const text = '/**/'.repeat(30000) + '{"compilerOptions":{ /*' + '\n'.repeat(130000) + '*/\n  "a":1}}'
+    const started = performance.now()
+    expect((await propose(text)).effect).not.toBeNull()
+    expect(performance.now() - started).toBeLessThan(3000)
+  })
+  test('does not take "/*/" for a comment', async () => {
+    expect(await propose('{\n  "compilerOptions": {\n    "a": 1\n  }\n}\n/*/')).toMatchObject({
+      blocker: 'not-json'
+    })
+  })
+  test('counts a lone carriage return as a line in the preview', async () => {
+    const { preview } = await propose('// a\r{\n  "compilerOptions": {\n    "a": 1\n  }\n}\n')
+    expect(preview?.line).toBe(4)
+  })
+  test('keeps Windows line endings', async () => {
+    const text = '// x\r\n{\r\n  "compilerOptions": {\r\n    "a": 1\r\n  }\r\n}\r\n'
+    expect(await inserted(text)).toBe(text.replace('{\r\n    "a"', '{\r\n' + line + '\r\n    "a"'))
+  })
+  test('reads a setting that is written beside comments', async () => {
+    expect(await propose('{\n  "compilerOptions": {\n    "strict": /* no */ false\n  }\n}')).toMatchObject({
+      state: 'contrary'
+    })
   })
 })
