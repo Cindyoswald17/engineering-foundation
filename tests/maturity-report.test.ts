@@ -95,7 +95,7 @@ describe.skipIf(process.platform !== 'linux')('maturity report', () => {
     const text = await report(root)
     expect(text).toMatch(/Workspace\n[\s\S]*TypeScript Strictness/u)
     expect(text).toMatch(/Workspace\n[\s\S]*Unit Testing/u)
-    expect(text).toContain('api (packages/api)')
+    expect(text).toContain('Could not judge anything in: packages/api')
   })
   test('shows a cycle and keeps member files out of the workspace of a monorepo', async () => {
     const root = project({
@@ -143,6 +143,96 @@ describe.skipIf(process.platform !== 'linux')('maturity report', () => {
       'src/a.test.ts': "import { test } from 'vitest'\ntest.skip('x', () => {})\n"
     })
     expect(await report(root)).toMatch(/Unit Testing .*; risk: skipped-test-syntax/u)
+  })
+  test('fits a monorepo of many packages on the page', async () => {
+    const members = Object.fromEntries(
+      Array.from({ length: 30 }, (_, i) => [
+        [`packages/p${i}/package.json`, JSON.stringify({ name: 'p' + i, scripts: { test: 'vitest run' } })],
+        [`packages/p${i}/tsconfig.json`, '{"compilerOptions":{"strict":false}}']
+      ]).flat()
+    )
+    const root = project({
+      'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'] }),
+      ...members
+    })
+    const text = await report(root)
+    expect(text.split('\n').length).toBeLessThanOrEqual(60)
+    expect(text).toMatch(/\d+ more project\(s\) not shown, \d+ with gaps/u)
+    expect(text).toContain('Next steps')
+  })
+  test('hides no project with a gap while showing a clean one', async () => {
+    const members = Object.fromEntries(
+      Array.from({ length: 9 }, (_, i) => [
+        [`packages/p${i}/package.json`, JSON.stringify({ name: 'p' + i, scripts: { test: 'vitest run' } })],
+        [`packages/p${i}/tsconfig.json`, '{"compilerOptions":{"strict":false}}']
+      ]).flat()
+    )
+    const root = project({
+      'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'] }),
+      ...members,
+      'packages/zz/package.json': '{"name":"zz"}',
+      'packages/zz/ARCHITECTURE.md': '# Architecture\n'
+    })
+    const text = await report(root)
+    expect(text).toContain('not shown')
+    expect(text).not.toContain('zz (packages/zz)')
+  })
+  test('keeps what the workspace meets through a document of a member', async () => {
+    const root = project({
+      'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'] }),
+      'packages/docs/package.json': '{"name":"docs"}',
+      'packages/docs/ARCHITECTURE.md': '# Architecture\n'
+    })
+    const [workspace] = (await report(root)).split('docs (packages/docs)')
+    expect(workspace).toMatch(/Has +Architecture Documentation/u)
+  })
+  test('lists a few broken scripts and counts the rest', async () => {
+    const scripts = Object.fromEntries(Array.from({ length: 30 }, (_, i) => ['lint:' + i, 'eslint .']))
+    const root = project({
+      'package.json': JSON.stringify({ name: 'x', scripts }),
+      'package-lock.json': JSON.stringify({ lockfileVersion: 3, packages: { '': {} } })
+    })
+    const text = await report(root)
+    expect(text).toContain('27 more script(s)')
+    expect(text.split('\n').length).toBeLessThanOrEqual(60)
+  })
+  test('meets the policy when only a fixture does not', async () => {
+    const root = project({
+      ...sample,
+      'tsconfig.json': '{"compilerOptions":{"strict":true}}',
+      'examples/loose/tsconfig.json': '{"compilerOptions":{"strict":false}}'
+    })
+    expect(await report(root)).toMatch(/Has +TypeScript Strictness/u)
+  })
+  test('does not meet the policy with one of its flags outside the examples', async () => {
+    const root = project({
+      ...sample,
+      'tsconfig.json': '{"compilerOptions":{"strictNullChecks":true}}',
+      'examples/loose/tsconfig.json': '{"compilerOptions":{"strict":false}}'
+    })
+    expect(await report(root)).toMatch(/Found +TypeScript Strictness/u)
+  })
+  test('takes no document of an example member for the workspace', async () => {
+    const root = project({
+      'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['examples/*'] }),
+      'examples/x/package.json': '{"name":"x"}',
+      'examples/x/ARCHITECTURE.md': '# Architecture\n'
+    })
+    expect(await report(root)).not.toMatch(/Has +Architecture Documentation/u)
+  })
+  test('does not take what examples and fixtures declare for the project', async () => {
+    const root = project({
+      ...sample,
+      'tsconfig.json': '{"compilerOptions":{"strict":true}}',
+      'examples/loose/tsconfig.json': '{"compilerOptions":{"strict":false}}',
+      'examples/app/package.json': JSON.stringify({ name: 'fixture', scripts: { lint: 'eslint .' } })
+    })
+    const text = await report(root)
+    expect(text).not.toContain('examples/')
+    expect(text).not.toContain('off:')
+    expect(text).not.toContain('Turn on strict type checks')
+    expect(text).not.toMatch(/fixture \(/u)
+    expect(text).toContain('Examples and fixtures not counted: 2')
   })
   test('says when not everything was read', async () => {
     const root = project({ ...sample, 'packages/x/package.json': '{' })
