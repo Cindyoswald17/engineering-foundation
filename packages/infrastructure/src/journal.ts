@@ -20,8 +20,16 @@ import { basename, dirname, isAbsolute, join, sep } from 'node:path'
  * The private record of write attempts. It is kept outside the project and is written before
  * anything in the project changes. No passive command imports this module.
  */
-export type OperationState = 'pending' | 'prepared' | 'completed' | 'failed' | 'not-started' | 'indeterminate'
-const settled: readonly OperationState[] = ['completed', 'failed', 'not-started']
+export type OperationState =
+  | 'pending'
+  | 'prepared'
+  | 'completed'
+  | 'failed'
+  | 'not-started'
+  | 'indeterminate'
+  | 'restored'
+  | 'left-as-is'
+const settled: readonly OperationState[] = ['completed', 'failed', 'not-started', 'restored', 'left-as-is']
 const states: readonly OperationState[] = ['pending', 'prepared', 'indeterminate', ...settled]
 
 export interface JournalOperation {
@@ -56,7 +64,20 @@ export interface Unresolved {
   /** An attempt that cannot be read is unresolved too. */
   readonly reason: 'unfinished' | 'unreadable'
 }
+/** An attempt read back from disk, to put a file back. */
+export interface Stored {
+  /** The attempt this one was putting back, or null when it was applying a plan. */
+  readonly restorationOf: string | null
+  readonly operations: readonly (Recorded & { readonly state: OperationState })[]
+  /** The kept bytes, refused unless they are still the ones recorded. */
+  original(operationId: string): Promise<Uint8Array>
+  mark(operationId: string, state: OperationState): void
+}
 export interface Journal {
+  /** Every attempt kept here, whatever project it is about. */
+  attempts(): string[]
+  /** Only an attempt on this very project can be read back. */
+  open(attempt: string): Stored
   begin(planId: string, operations: readonly JournalOperation[]): Promise<Attempt>
   /** Attempts on this project that a person has to look at before another one. */
   unresolved(): Unresolved[]
@@ -165,44 +186,74 @@ interface Identity {
   readonly directory: string
 }
 function identity(project: string): Identity {
-  const { dev, ino } = lstatSync(project, { bigint: true })
-  return { project, directory: `${dev}:${ino}` }
+  // The birth time tells apart a new directory that was given a freed inode number.
+  const { dev, ino, birthtimeNs } = lstatSync(project, { bigint: true })
+  return { project, directory: `${dev}:${ino}:${birthtimeNs}` }
 }
 interface Intent extends Identity {
   readonly planId: string
   readonly operations: readonly Recorded[]
 }
+/** A plain name beside the target, of the form this module gives. */
+const beside = (path: string, name: unknown, kind: string): boolean =>
+  typeof name === 'string' &&
+  !name.includes('/') &&
+  name.startsWith(basename(path) + '.') &&
+  name.endsWith('.' + kind)
+
+/** Throws unless the intent and every event on disk are complete and well formed. */
+function load(directory: string): { intent: Intent; last: Map<string, OperationState>; next: number } {
+  const intent = JSON.parse(readFileSync(join(directory, 'intent.json'), 'utf8')) as Intent
+  if (
+    typeof intent.project !== 'string' ||
+    typeof intent.directory !== 'string' ||
+    !Array.isArray(intent.operations) ||
+    !intent.operations.length ||
+    typeof intent.planId !== 'string' ||
+    !intent.operations.every(
+      (o) =>
+        typeof o?.id === 'string' &&
+        typeof o.path === 'string' &&
+        beside(o.path, o.staged, 'staged') &&
+        beside(o.path, o.aside, 'aside')
+    )
+  )
+    throw Error('journal-damaged')
+  const last = new Map<string, OperationState>(intent.operations.map((o) => [o.id, 'pending']))
+  const events = readdirSync(directory)
+    .filter((name) => name.startsWith('event-'))
+    .sort()
+  let next = 0
+  for (const name of events) {
+    if (!/^event-\d{4}\.json$/u.test(name)) throw Error('journal-damaged')
+    const event = JSON.parse(readFileSync(join(directory, name), 'utf8')) as {
+      id: string
+      state: OperationState
+    }
+    if (!last.has(event.id) || !states.includes(event.state)) throw Error('journal-damaged')
+    last.set(event.id, event.state)
+    next = Number(name.slice(6, 10)) + 1
+  }
+  return { intent, last, next }
+}
+function stillThere({ project, directory }: Identity): boolean {
+  try {
+    return identity(project).directory === directory
+  } catch {
+    return false
+  }
+}
 /** Null means settled, or about an unrelated project. */
 function inspect(directory: string, current: Identity): Unresolved['reason'] | null {
   try {
-    const intent = JSON.parse(readFileSync(join(directory, 'intent.json'), 'utf8')) as Intent
-    if (
-      typeof intent.project !== 'string' ||
-      typeof intent.directory !== 'string' ||
-      !Array.isArray(intent.operations) ||
-      !intent.operations.length ||
-      !intent.operations.every((o) => typeof o?.id === 'string')
-    )
-      return 'unreadable'
+    const { intent, last } = load(directory)
     // A root above or below this one reaches the same files.
     const related =
       intent.directory === current.directory ||
-      within(intent.project, current.project) ||
-      within(current.project, intent.project)
+      ((within(intent.project, current.project) || within(current.project, intent.project)) &&
+        // A recorded project that is no longer there is not reached through this one.
+        stillThere(intent))
     if (!related) return null
-    const last = new Map<string, OperationState>(intent.operations.map((o) => [o.id, 'pending']))
-    const events = readdirSync(directory)
-      .filter((name) => name.startsWith('event-'))
-      .sort()
-    for (const name of events) {
-      if (!/^event-\d{4}\.json$/u.test(name)) return 'unreadable'
-      const event = JSON.parse(readFileSync(join(directory, name), 'utf8')) as {
-        id: string
-        state: OperationState
-      }
-      if (!last.has(event.id) || !states.includes(event.state)) return 'unreadable'
-      last.set(event.id, event.state)
-    }
     return [...last.values()].every((state) => settled.includes(state)) ? null : 'unfinished'
   } catch {
     return 'unreadable'
@@ -224,7 +275,50 @@ export function openJournal(directory: string, projectRoot: string): Journal {
     )
       throw Error('journal-moved')
   }
+  /** Appends one event file per state change. The number is taken from disk each time. */
+  function marker(attempt: string, known: readonly Recorded[]): Attempt['mark'] {
+    return (operationId, state): void => {
+      if (!known.some((o) => o.id === operationId) || !states.includes(state))
+        throw Error('journal-unknown-event')
+      stillOutside()
+      for (;;) {
+        const { next } = load(attempt)
+        if (next > 9999) throw Error('journal-full')
+        const name = `event-${String(next).padStart(4, '0')}.json`
+        try {
+          store(join(attempt, name), JSON.stringify({ id: operationId, state }))
+          return
+        } catch (error) {
+          // Another attempt on the record took the number first.
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        }
+      }
+    }
+  }
   return {
+    attempts(): string[] {
+      return readdirSync(journal).sort()
+    },
+    open(id): Stored {
+      if (!/^[0-9a-f-]{36}$/u.test(id)) throw Error('journal-unknown-attempt')
+      const attempt = join(journal, id)
+      const { intent, last } = load(attempt)
+      const current = identity(project)
+      // A rename keeps the directory. A new one at the same path is another project.
+      if (intent.directory !== current.directory) throw Error('journal-other-project')
+      return {
+        restorationOf: intent.planId.startsWith('restore:') ? intent.planId.slice(8) : null,
+        operations: intent.operations.map((o) => ({ ...o, state: last.get(o.id)! })),
+        async original(operationId): Promise<Uint8Array> {
+          const found = intent.operations.find((o) => o.id === operationId)
+          if (!found?.backup || !/^original-\d+$/u.test(found.backup)) throw Error('journal-no-original')
+          const bytes = new Uint8Array(readFileSync(join(attempt, found.backup)))
+          if ((await sha256(bytes)) !== found.beforeDigest) throw Error('journal-original-mismatch')
+          return bytes
+        },
+        mark: marker(attempt, intent.operations)
+      }
+    },
     async begin(planId, operations): Promise<Attempt> {
       // Everything is copied before the first wait, so that the checks hold for what is kept.
       const wanted = operations.map(({ id, path, original, beforeDigest, afterDigest }) => ({
@@ -270,20 +364,7 @@ export function openJournal(directory: string, projectRoot: string): Journal {
         rmSync(attempt, { recursive: true, force: true })
         throw error
       }
-      let sequence = 0
-      return {
-        id,
-        directory: attempt,
-        operations: recorded,
-        mark(operationId, state): void {
-          if (!recorded.some((o) => o.id === operationId) || !states.includes(state))
-            throw Error('journal-unknown-event')
-          if (sequence > 9999) throw Error('journal-full')
-          stillOutside()
-          const name = `event-${String(sequence++).padStart(4, '0')}.json`
-          store(join(attempt, name), JSON.stringify({ id: operationId, state }))
-        }
-      }
+      return { id, directory: attempt, operations: recorded, mark: marker(attempt, recorded) }
     },
     unresolved(): Unresolved[] {
       const found: Unresolved[] = []

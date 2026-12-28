@@ -48,3 +48,33 @@ export function createConsentDesk(): ConsentDesk {
     }
   }
 }
+
+/** Putting one file back is a change of its own, with its own consent. */
+export interface Restoration {
+  readonly attempt: string
+  readonly operationId: string
+  /**
+   * What the person was told when asked. The first two write the original back; the others
+   * only settle the record and leave the file as it is.
+   */
+  readonly found: 'applied' | 'missing' | 'original' | 'altered' | 'untouched'
+}
+export interface RestoreDesk {
+  grant(restoration: Restoration): Restoration
+  /** Spends the consent and returns what it was given for. */
+  redeem(consent: Restoration): Restoration
+}
+export function createRestoreDesk(): RestoreDesk {
+  const granted = new WeakSet<Restoration>()
+  return {
+    grant({ attempt, operationId, found }): Restoration {
+      const consent: Restoration = Object.freeze({ attempt, operationId, found })
+      granted.add(consent)
+      return consent
+    },
+    redeem(consent): Restoration {
+      if (!granted.delete(consent)) throw Error('consent-unknown-or-spent')
+      return consent
+    }
+  }
+}

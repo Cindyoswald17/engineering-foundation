@@ -40,10 +40,25 @@ report says what was completed, failed, not started or is uncertain.
 - **Extended attributes and ACLs are lost**, which can widen access to the file.
 - **The original stays beside the file** until a person removes it. Nothing is restored or cleaned
   up automatically, and an uncertain file keeps its lock. A staged file can remain beside it.
+- A record of a project that was deleted stays in the directory and no longer blocks anything.
 - **The record can fail on a full disk.** The report says so, nothing further is started, and the
   attempt stays unresolved.
 - A process that changes mounts or moves folders between a check and the write it precedes is
   outside what this guards against.
+
+## Restoring one file
+
+A person can put one file of an attempt back as it was, with a new single-use consent for that
+file alone. The kept bytes are verified against the record. A file that holds anything other than
+those bytes or what that attempt wrote is never written over. Only an operation that may have
+changed the file can be put back: a failed or never started one cannot. The restoration is recorded
+as an attempt of its own, keeps what it replaced beside the file, and is itself never put back.
+
+Nothing is resumed or rolled back as a group. After an interruption the lock stays: a person checks
+that nothing is still running, removes `<file>.eft-lock`, and then asks to restore. A file that
+was never changed, one a person has since edited, and an interrupted restoration are only marked
+as settled, again with consent and without writing. A missing file is created again with the permissions
+of the copy set aside, or readable by its owner alone when that copy is gone.
 
 ## Limits
 
