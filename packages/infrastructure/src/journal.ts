@@ -10,6 +10,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -58,6 +59,8 @@ export interface Attempt {
   readonly directory: string
   readonly operations: readonly Recorded[]
   mark(operationId: string, state: OperationState): void
+  /** Keeps the note given to begin(). Called once the states are recorded. Never throws. */
+  keepNote(): void
 }
 export interface Unresolved {
   readonly attempt: string
@@ -74,6 +77,10 @@ export interface Stored {
   readonly operations: readonly (Recorded & { readonly state: OperationState })[]
   /** The kept bytes, refused unless they are still the ones recorded. */
   original(operationId: string): Promise<Uint8Array>
+  /** What was kept with the attempt when it began, refused if it has changed. */
+  note(): Promise<string | null>
+  /** The digest of the file now, 'absent' when no plain file is there, null when it cannot be read. */
+  current(operationId: string): Promise<string | null>
   mark(operationId: string, state: OperationState): void
 }
 export interface Journal {
@@ -81,13 +88,14 @@ export interface Journal {
   attempts(): string[]
   /** Only an attempt on this very project can be read back. */
   open(attempt: string): Stored
-  begin(planId: string, operations: readonly JournalOperation[]): Promise<Attempt>
+  begin(planId: string, operations: readonly JournalOperation[], note?: string): Promise<Attempt>
   /** Attempts on this project that a person has to look at before another one. */
   unresolved(): Unresolved[]
 }
 
 const maxOperations = 16
 const maxOriginals = 8388608
+const maxNote = 9437184
 
 async function sha256(bytes: Uint8Array): Promise<string> {
   const digest = await globalThis.crypto.subtle.digest('SHA-256', new Uint8Array(bytes))
@@ -196,6 +204,7 @@ function identity(project: string): Identity {
 interface Intent extends Identity {
   readonly planId: string
   readonly operations: readonly Recorded[]
+  readonly noteDigest?: string
 }
 /** A plain name beside the target, of the form this module gives. */
 const beside = (path: string, name: unknown, kind: string): boolean =>
@@ -263,8 +272,15 @@ function inspect(directory: string, current: Identity): Unresolved['reason'] | n
   }
 }
 
-export function openJournal(directory: string, projectRoot: string): Journal {
+export function openJournal(
+  directory: string,
+  projectRoot: string,
+  options: { readonly create?: boolean } = {}
+): Journal {
   const project = realpathSync.native(projectRoot)
+  // A reader makes nothing, not even the record folder.
+  if (options.create === false && !lstatSync(directory, { throwIfNoEntry: false }))
+    throw Error('nothing-to-verify')
   const journal = privateDirectory(directory, project)
   const opened = lstatSync(journal, { bigint: true })
   /** Checked again before writing: the path may have been moved or replaced since. */
@@ -320,10 +336,36 @@ export function openJournal(directory: string, projectRoot: string): Journal {
           if ((await sha256(bytes)) !== found.beforeDigest) throw Error('journal-original-mismatch')
           return bytes
         },
+        async note(): Promise<string | null> {
+          if (intent.noteDigest === undefined) return null
+          const path = join(attempt, 'note.json')
+          const info = statSync(path, { throwIfNoEntry: false })
+          if (!info) return null
+          if (info.size > maxNote) throw Error('journal-damaged')
+          const bytes = new Uint8Array(readFileSync(path))
+          if ((await sha256(bytes)) !== intent.noteDigest) throw Error('journal-note-mismatch')
+          return new TextDecoder().decode(bytes)
+        },
+        async current(operationId): Promise<string | null> {
+          const found = intent.operations.find((o) => o.id === operationId)
+          if (!found) return null
+          try {
+            const path = join(project, found.path)
+            if (!within(project, path)) return null
+            // A link on the way, or anything but a plain file, is not the file that was written.
+            if (realpathSync.native(path) !== path) return 'absent'
+            const info = lstatSync(path)
+            if (!info.isFile() || info.size > maxOriginals) return 'absent'
+            return await sha256(new Uint8Array(readFileSync(path)))
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code
+            return code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP' ? 'absent' : null
+          }
+        },
         mark: marker(attempt, intent.operations)
       }
     },
-    async begin(planId, operations): Promise<Attempt> {
+    async begin(planId, operations, note): Promise<Attempt> {
       // Everything is copied before the first wait, so that the checks hold for what is kept.
       const wanted = operations.map(({ id, path, original, beforeDigest, afterDigest }) => ({
         id,
@@ -336,6 +378,9 @@ export function openJournal(directory: string, projectRoot: string): Journal {
       if (new Set(wanted.map((o) => o.id)).size !== wanted.length) throw Error('journal-duplicate-operation')
       if (wanted.reduce((total, o) => total + (o.original?.length ?? 0), 0) > maxOriginals)
         throw Error('journal-too-large')
+      const kept = note === undefined ? undefined : new TextEncoder().encode(note)
+      if (kept && kept.length > maxNote) throw Error('journal-too-large')
+      const noteDigest = kept && (await sha256(kept))
       // What is kept has to be what the plan said would be replaced.
       for (const { original, beforeDigest } of wanted)
         if ((original && (await sha256(original))) !== beforeDigest) throw Error('journal-original-mismatch')
@@ -355,20 +400,46 @@ export function openJournal(directory: string, projectRoot: string): Journal {
       })
       // No waiting from here on.
       stillOutside()
+      // Putting back needs room more than the applied attempt needs its earlier reading.
+      const restored = /^restore:([0-9a-f-]{36})$/u.exec(planId)?.[1]
+      if (restored) rmSync(join(journal, restored, 'note.json'), { force: true })
       mkdirSync(attempt, { mode: 0o700 })
       try {
         flush(journal)
         for (const [index, { original }] of wanted.entries())
           if (original) store(join(attempt, `original-${index}`), original)
         // Written last: an intent on disk means the originals it names are there.
-        const intent: Intent = { ...identity(project), planId, operations: recorded }
+        const intent: Intent = {
+          ...identity(project),
+          planId,
+          operations: recorded,
+          ...(noteDigest ? { noteDigest } : {})
+        }
         store(join(attempt, 'intent.json'), JSON.stringify(intent))
       } catch (error) {
         // Nothing in the project has changed yet, so a half made record is only noise.
         rmSync(attempt, { recursive: true, force: true })
         throw error
       }
-      return { id, directory: attempt, operations: recorded, mark: marker(attempt, recorded) }
+      return {
+        id,
+        directory: attempt,
+        operations: recorded,
+        mark: marker(attempt, recorded),
+        keepNote(): void {
+          // Only what allows a fuller check later. It is written last, so that it takes no room
+          // the record of the change needs, and failing to keep it changes nothing else.
+          try {
+            if (!kept) return
+            // Under its name only when it is whole.
+            store(join(attempt, 'note.partial'), kept)
+            renameSync(join(attempt, 'note.partial'), join(attempt, 'note.json'))
+            flush(attempt)
+          } catch {
+            // Verification then says that there is no earlier reading.
+          }
+        }
+      }
     },
     unresolved(): Unresolved[] {
       const found: Unresolved[] = []
