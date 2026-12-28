@@ -32,7 +32,10 @@ export function preflight(root: string, record: string): void {
 }
 export {
   inspectRestore,
+  listRestorable,
   restore,
+  type Listing,
+  type Restorable,
   type Restored,
   type RestoreServices,
   type RestoreSubject
