@@ -115,3 +115,146 @@ test('mixed type and dynamic cycle is not a value-only cycle', async () => {
     'combined'
   ])
 })
+
+test.each([
+  ['a declared package', "import x from '@nestjs/common/decorators'"],
+  ['a Node module', "import { join } from 'node:path'; import fs from 'fs'"],
+  ['a required package', "const x = require('@nestjs/common')"],
+  ['a package known by its types', "import express from 'express'"],
+  ['an asset', "import './styles.scss'; import data from './data.json'"]
+])('an import of %s cannot close a cycle', async (_, code) => {
+  const entry = await evaluate(circular, {
+    'package.json': { dependencies: { '@nestjs/common': '1' }, devDependencies: { '@types/express': '1' } },
+    'a.ts': code
+  })
+  expect(entry.result.assessment.limitations).toEqual([])
+  expect(entry.result.assessment.assurance).toBe('verified')
+})
+test.each([
+  ['an undeclared package', {}, "import 'left-pad'"],
+  ['an alias of a declared name', { paths: { 'pkg/*': ['./missing/*'] } }, "import 'pkg/a'"],
+  ['a folder under baseUrl', { baseUrl: './src' }, "import 'pkg/a'"]
+])('%s stays unresolved', async (_, compilerOptions, code) => {
+  const entry = await evaluate(circular, {
+    'package.json': { dependencies: { pkg: '1' } },
+    'tsconfig.json': { compilerOptions },
+    'src/pkg/a.ts': 'export {}',
+    'a.ts': code
+  })
+  expect(entry.result.assessment.limitations).toContain('unresolved-import')
+})
+test('a required file closes a cycle', async () => {
+  const entry = await evaluate(circular, { 'a.js': "require('./b')", 'b.js': "require('./a')" })
+  expect(entry.findings[0]?.code).toBe('dependency-cycle')
+})
+test('more files than evidence kept still answer', async () => {
+  const files = Object.fromEntries(
+    Array.from({ length: 400 }, (_, i) => [`f${i}.ts`, i ? `import './f${i - 1}'` : 'export {}'])
+  )
+  const entry = await evaluate(circular, files)
+  expect(entry.result.assessment.limitations).toEqual([])
+  expect(entry.result.assessment.assurance).toBe('verified')
+  expect(entry.result.evidence.length).toBeLessThanOrEqual(256)
+})
+
+test.each([
+  [
+    'a local module named like a Node one under baseUrl',
+    {
+      'tsconfig.json': { compilerOptions: { baseUrl: './src' } },
+      'src/constants.ts': "import 'events/bus'",
+      'src/events/bus.ts': "import 'constants'"
+    }
+  ],
+  [
+    'a package linked under another name',
+    {
+      'package.json': { dependencies: { shared: 'file:./lib' } },
+      'lib/package.json': { name: '@o/lib' },
+      'a.ts': "import 'shared'",
+      'lib/index.ts': "import '../a'"
+    }
+  ],
+  [
+    'a folder an unread configuration may shorten',
+    {
+      'package.json': { dependencies: { utils: '1' } },
+      'jsconfig.json': { compilerOptions: { baseUrl: 'src' } },
+      'src/utils/a.js': "import 'utils/b'",
+      'src/utils/b.js': "import 'utils/a'"
+    }
+  ],
+  [
+    'an asset name that is also code',
+    { 'a.ts': "import './q.graphql'", 'q.graphql.ts': "import './a'", 'q.graphql.js': '' }
+  ],
+  [
+    'a folder whose manifest names another entry',
+    {
+      'a.js': "require('./lib')",
+      'lib/package.json': { main: 'main.js' },
+      'lib/index.js': '',
+      'lib/main.js': "require('../a')"
+    }
+  ]
+])('never says there is no cycle with %s', async (_, files) => {
+  const entry = await evaluate(circular, files)
+  expect(entry.result.assessment.assurance === 'verified' && !entry.findings.length).toBe(false)
+})
+test('installed packages do not turn their names into local code', async () => {
+  const entry = await evaluate(circular, {
+    'package.json': { dependencies: { '@angular/core': '1' } },
+    'node_modules/@angular/core/package.json': { name: '@angular/core' },
+    'a.ts': "import '@angular/core'"
+  })
+  expect(entry.result.assessment.assurance).toBe('verified')
+})
+test('a second file under another extension does not make an import ambiguous', async () => {
+  const entry = await evaluate(circular, { 'a.ts': "import './c'", 'c.ts': '', 'c.mjs': '' })
+  expect(entry.result.assessment.limitations).toEqual([])
+})
+test('a require is not an import a restriction covers', async () => {
+  const entry = await evaluate(boundary, {
+    '.eslintrc.json': { rules: { 'no-restricted-imports': ['error', 'lodash'] } },
+    'a.js': "require('lodash')"
+  })
+  expect(entry.findings).toHaveLength(0)
+})
+
+test.each([
+  ['a wrapper named like its package', { 'src/lib/redis.ts': "import 'redis'" }],
+  ['types declared for a package', { 'src/types/express/index.d.ts': '', 'src/a.ts': "import 'express'" }],
+  ['a Jest mock', { '__mocks__/axios.ts': '', 'src/a.ts': "import 'axios'" }],
+  ['a file named like a Node module', { 'src/shared/util.ts': '', 'src/a.ts': "import 'util'" }],
+  [
+    'a catch-all alias',
+    { 'tsconfig.json': { compilerOptions: { paths: { '*': ['node_modules/*'] } } }, 'a.ts': "import 'redis'" }
+  ]
+])('%s does not hide a package', async (_, files) => {
+  const entry = await evaluate(circular, {
+    'package.json': { dependencies: { redis: '1', express: '1', axios: '1' } },
+    ...files
+  })
+  expect(entry.result.assessment.limitations).not.toContain('unresolved-import')
+})
+test.each([
+  ['its index', 'other/index', 'utils/index'],
+  ['its index with an extension', 'other/index.js', 'utils/index.js']
+])('a folder under baseUrl named through %s stays local', async (_, one, two) => {
+  const entry = await evaluate(circular, {
+    'package.json': { dependencies: { utils: '1', other: '1' } },
+    'tsconfig.json': { compilerOptions: { baseUrl: 'src' } },
+    'src/utils/index.ts': `import '${one}'`,
+    'src/other/index.ts': `import '${two}'`
+  })
+  expect(entry.result.assessment.assurance === 'verified' && !entry.findings.length).toBe(false)
+})
+test('an alias of a configuration that is not the resolved one stays local', async () => {
+  const entry = await evaluate(circular, {
+    'package.json': { dependencies: { utils: '1' } },
+    'tsconfig.base.json': { compilerOptions: { paths: { 'utils/*': ['./u/*'] } } },
+    'u/a.ts': "import 'utils/b'",
+    'u/b.ts': "import 'utils/a'"
+  })
+  expect(entry.result.assessment.assurance === 'verified' && !entry.findings.length).toBe(false)
+})
