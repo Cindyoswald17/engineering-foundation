@@ -189,6 +189,64 @@ function reproduce(root: string): void {
   assert.equal(digestOf(join(root, basename(archive))), digestOf(archive), 'the archive is not reproducible')
   console.log('Reproduced', basename(archive), 'sha256:' + digestOf(archive))
 }
+// Node modules that start processes, open connections or load other code.
+const reaching =
+  /^(?:node:)?(?:child_process|cluster|worker_threads|vm|net|tls|dgram|dns|https?|http2|inspector|module|sqlite|test|_http_\w+|_tls_\w+)(?:\/|$)/
+// Looked at and allowed: the profiler of the compiler, and the one thing this package does.
+const allowed = new Set(['typescript inspector', 'require-from-string module'])
+/** The literal names a file imports or requires. Computed names and globals are not seen. */
+function imported(file: string, code: string): string[] {
+  const found: string[] = []
+  const visit = (node: ts.Node): void => {
+    const name =
+      ts.isImportDeclaration(node) || ts.isExportDeclaration(node)
+        ? node.moduleSpecifier
+        : ts.isCallExpression(node) &&
+            (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+              (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
+          ? node.arguments[0]
+          : undefined
+    if (name && ts.isStringLiteralLike(name)) found.push(name.text)
+    ts.forEachChild(node, visit)
+  }
+  visit(ts.createSourceFile(file, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS))
+  return found
+}
+function inspectDependencies(paths: string[], modules: Set<string>): void {
+  const out = mkdtempSync(join(tmpdir(), 'eft-inspect-'))
+  try {
+    execFileSync('tar', ['-xzf', archive, '-C', out])
+    const read = (file: string): string => readFileSync(join(out, file), 'utf8')
+    const shipped = [...modules].sort().map((key) => {
+      const metadata = JSON.parse(read('package/node_modules/' + key + '/package.json')) as Manifest & {
+        license: string
+      }
+      return `| ${key} | ${metadata.version} | ${metadata.license} |`
+    })
+    // Every row of the one table of the document, without its two header lines.
+    const listed = readFileSync('docs/architecture/COMPONENTS.md', 'utf8')
+      .split('\n')
+      .filter((line) => line.startsWith('|'))
+      .slice(2)
+      .map((line) => line.split('|').slice(0, 4).join('|') + '|')
+    assert.deepEqual(listed, shipped, 'docs/architecture/COMPONENTS.md does not list what is shipped')
+    assert(paths.includes('package/node_modules/typescript/ThirdPartyNoticeText.txt'), 'notices')
+    for (const path of paths.filter((p) => p.startsWith('package/node_modules/'))) {
+      assert(path.split('/node_modules/').length === 2, path + ' is a nested dependency')
+      // Nothing that could be built or run by another name.
+      assert(/(?:\.[cm]?js|\.json|\.md|\.txt|\.bnf|\/licen[cs]e)$/i.test(path), path + ' is an unexpected file')
+      if (!/\.[cm]?js$/i.test(path)) continue
+      const key = path.split('/')[2]
+      for (const name of imported(path, read(path)))
+        assert(
+          !reaching.test(name) || allowed.has(key + ' ' + name.replace(/^node:/, '')),
+          path + ' imports ' + name
+        )
+    }
+  } finally {
+    rmSync(out, { recursive: true, force: true })
+  }
+}
 function inspect(): void {
   const paths = execFileSync('tar', ['-tzf', archive], { encoding: 'utf8' }).trim().split('\n')
   assert.equal(new Set(paths).size, paths.length, 'duplicate archive entry')
@@ -255,7 +313,39 @@ function inspect(): void {
       String(key)
     )
   }
+  inspectDependencies(paths, modules as Set<string>)
   console.log(basename(archive), paths.length, 'files', ...modules)
+}
+/** Every shipped file of a dependency is the one of the registry archive named by the lockfile. */
+function upstream(root: string): void {
+  const lock = readFileSync('pnpm-lock.yaml', 'utf8')
+  const shipped = join(root, 'shipped')
+  mkdirSync(shipped)
+  execFileSync('tar', ['-xzf', archive, '-C', shipped])
+  const modules = join(shipped, 'package/node_modules')
+  for (const key of readdirSync(modules).sort()) {
+    const { version } = manifest(join(modules, key))
+    const out = join(root, key)
+    mkdirSync(out)
+    const file = execFileSync('npm', ['pack', key + '@' + version, '--ignore-scripts', '--silent'], {
+      cwd: out,
+      encoding: 'utf8'
+    }).trim()
+    const integrity = 'sha512-' + createHash('sha512').update(readFileSync(join(out, file))).digest('base64')
+    const entry = lock.slice(lock.indexOf('\n  ' + key + '@' + version + ':'))
+    assert(entry.split('\n')[2]?.includes(integrity), key + ': not the archive of the lockfile')
+    execFileSync('tar', ['-xzf', file], { cwd: out })
+    let files = 0
+    for (const item of readdirSync(join(modules, key), { recursive: true, encoding: 'utf8' })) {
+      if (!statSync(join(modules, key, item)).isFile()) continue
+      files++
+      assert(
+        readFileSync(join(modules, key, item)).equals(readFileSync(join(out, 'package', item))),
+        key + '/' + item + ' differs from the registry'
+      )
+    }
+    console.log('Matches the registry:', key, version, files, 'files')
+  }
 }
 function fingerprint(path: string): string {
   const hash = createHash('sha256')
@@ -555,6 +645,9 @@ try {
       break
     case 'check':
       inspect()
+      break
+    case 'upstream':
+      upstream(root)
       break
     case 'test':
       reproduce(mkdtempSync(join(root, 'again-')))
