@@ -26,6 +26,8 @@ export interface RestoreSubject {
 }
 export interface RestoreServices {
   readonly desk: RestoreDesk
+  /** Lets a test act between the judging of the file and the writing of it. */
+  readonly checked?: () => void
   /** Lets a test stop the work between two steps. */
   readonly at?: (step: Step, path: string) => void
 }
@@ -34,8 +36,8 @@ export interface Restored {
   /** `left-as-is` settles the record without writing to the file. */
   readonly state: 'restored' | 'left-as-is' | 'failed' | 'indeterminate'
   readonly reason: string | null
-  /** Where the replaced content now is, beside the file. */
-  readonly replaced: string | null
+  /** Whether content was replaced. It is then in the record. */
+  readonly replaced: boolean
   /** False when a record could not be completed. */
   readonly recorded: boolean
   readonly locked: boolean
@@ -54,6 +56,7 @@ interface Looked {
   readonly journal: Journal
   readonly stored: Stored
   readonly operation: Operation
+  readonly attempt: string
 }
 function look({ root, journal: directory, attempt, operationId }: RestoreSubject): Looked {
   checkFilesystem(root)
@@ -62,41 +65,101 @@ function look({ root, journal: directory, attempt, operationId }: RestoreSubject
   const stored = journal.open(attempt)
   const operation = stored.operations.find((o) => o.id === operationId)
   if (!operation) throw Error('nothing-to-restore')
-  return { journal, stored, operation }
+  return { journal, stored, operation, attempt }
 }
 const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
-/**
- * Every name any attempt may have left beside this file: the one being put back, and the
- * restorations of it. Only a name that is the file itself is ever acted on.
- */
-function twinsOf(journal: Journal, path: string): string[] {
-  return journal.attempts().flatMap((id) => {
-    try {
-      return journal
-        .open(id)
-        .operations.filter((o) => o.path === path)
-        .flatMap((o) => [o.staged, o.aside])
-    } catch {
-      return []
-    }
-  })
+
+const same = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i])
+/** Whether a write of `to` over `from`, stopped part way, can have left this. */
+export function halfWritten(found: Uint8Array, from: Uint8Array, to: Uint8Array): boolean {
+  let head = 0
+  while (head < found.length && head < to.length && found[head] === to[head]) head++
+  // Longer than before: nothing of `from` is left after what was written.
+  if (found.length > from.length) return head === found.length
+  if (found.length !== from.length) return false
+  let tail = found.length
+  while (tail > 0 && found[tail - 1] === from[tail - 1]) tail--
+  return tail <= head
 }
 
-async function state(looked: Looked, target: Target): Promise<Restoration['found']> {
+/** Whether this restoration, stopped part way, can have left the content while writing the original. */
+async function leftBy(
+  restoration: Stored,
+  path: string,
+  original: Uint8Array,
+  found: Uint8Array
+): Promise<boolean> {
+  for (const o of restoration.operations) {
+    if (o.path !== path || !open.includes(o.state)) continue
+    // A restoration with nothing kept was creating the file again, so even an empty file is its own.
+    const from = o.backup ? await restoration.original(o.id) : new Uint8Array()
+    if (o.backup && same(found, from)) continue
+    if (!same(found, original) && halfWritten(found, from, original)) return true
+  }
+  return false
+}
+
+/**
+ * Whether the content is what a write the record shows as unfinished would have left: the
+ * attempt itself, or a restoration of it. Anything else is someone's edit.
+ */
+async function interrupted(looked: Looked, found: Uint8Array): Promise<boolean> {
+  const { journal, operation, stored, attempt } = looked
+  if (!operation.backup) return false
+  const original = await stored.original(operation.id)
+  if (open.includes(operation.state)) {
+    const intended = await stored.intended(operation.id)
+    if (intended && found.length && halfWritten(found, original, intended)) return true
+  }
+  for (const id of journal.attempts()) {
+    let other: Stored
+    try {
+      other = journal.open(id)
+    } catch {
+      continue
+    }
+    if (other.restorationOf === attempt && (await leftBy(other, operation.path, original, found))) return true
+  }
+  return false
+}
+
+/**
+ * A restoration that left the file half written is not let go of: it is what shows that the
+ * content is ours, and the change it was restoring is how the file is put right.
+ */
+async function holdsHalfWritten(looked: Looked, target: Target): Promise<boolean> {
   const { journal, operation, stored } = looked
+  if (stored.restorationOf === null || !target.has(nameOf(operation.path))) return false
+  const restored = journal.open(stored.restorationOf)
+  const change = restored.operations.find((o) => o.path === operation.path)
+  if (!change?.backup) return false
+  return leftBy(stored, operation.path, await restored.original(change.id), target.read())
+}
+
+interface State {
+  readonly found: Restoration['found']
+  /** The content that was judged, which is the only content a restoration may write over. */
+  readonly bytes?: Uint8Array
+}
+
+async function state(looked: Looked, target: Target): Promise<State> {
+  const { operation, stored } = looked
   // A restoration is never put back, which would apply the change again. It is only settled.
   if (stored.restorationOf !== null || operation.state === 'pending') {
     if (!open.includes(operation.state)) throw Error('nothing-to-restore')
-    return 'untouched'
+    if (await holdsHalfWritten(looked, target)) throw Error('restore-the-change-first')
+    return { found: 'untouched' }
   }
   if (!published.includes(operation.state) || !operation.beforeDigest) throw Error('nothing-to-restore')
-  if (!target.has(nameOf(operation.path))) return 'missing'
-  const current = await digest(target.read(twinsOf(journal, operation.path)))
-  if (current === operation.beforeDigest) return 'original'
-  if (current === operation.afterDigest) return 'applied'
+  if (!target.has(nameOf(operation.path))) return { found: 'missing' }
+  const bytes = target.read()
+  const current = await digest(bytes)
+  if (current === operation.beforeDigest) return { found: 'original', bytes }
+  if (current === operation.afterDigest) return { found: 'applied', bytes }
+  if (await interrupted(looked, bytes)) return { found: 'partial', bytes }
   // Someone else's work. A finished attempt needs nothing; an open one can only be let go.
   if (operation.state === 'completed') throw Error('altered-since')
-  return 'altered'
+  return { found: 'altered' }
 }
 
 /** What restoring would do, for a person to consent to. It changes nothing in the tree. */
@@ -106,7 +169,7 @@ export async function inspectRestore(subject: RestoreSubject): Promise<Restorati
   try {
     const { attempt, operationId } = subject
     // Read again now that the file is locked.
-    return { attempt, operationId, path, found: await state(look(subject), target) }
+    return { attempt, operationId, path, found: (await state(look(subject), target)).found }
   } finally {
     target.close(false)
   }
@@ -158,7 +221,8 @@ export async function listRestorable(root: string, record: string): Promise<List
       }
     }
   }
-  const writes = (entry: Restorable): number => Number(entry.found === 'applied' || entry.found === 'missing')
+  const writes = (entry: Restorable): number =>
+    Number(entry.found === 'applied' || entry.found === 'partial' || entry.found === 'missing')
   const stuck = journal.unresolved().filter(({ attempt }) => {
     try {
       journal.open(attempt)
@@ -227,7 +291,8 @@ export async function restore(
   try {
     const looked = look(subject)
     const { journal, stored, operation } = looked
-    const found = await state(looked, target)
+    const { found, bytes } = await state(looked, target)
+    services.checked?.()
     if (found !== granted.found) throw Error('altered-since')
     let recorded = true
     const settle = (mark: Stored['mark'], value: OperationState): void => {
@@ -237,55 +302,49 @@ export async function restore(
         recorded = false
       }
     }
-    const finish = (result: Restored['state'], reason: string | null, replaced: string | null): Restored => {
+    const finish = (result: Restored['state'], reason: string | null, replaced: boolean): Restored => {
       if (result === 'restored' || result === 'left-as-is') {
         settle(stored.mark, result)
         recorded = settleRestorations(journal, subject.attempt, path) && recorded
       }
       return { path, state: result, reason, replaced, recorded, locked: close() }
     }
-    // A stop between linking and unlinking leaves the file with two names, both ours. Removing
-    // the spare one changes no content, so it is done even when the file is left as it is.
-    target.release(twinsOf(journal, path))
-    if (found === 'altered' || found === 'untouched') return finish('left-as-is', null, null)
-    if (found === 'original') return finish('restored', null, null)
+    if (found === 'altered' || found === 'untouched') return finish('left-as-is', null, false)
+    if (found === 'original') return finish('restored', null, false)
     const original = await stored.original(operation.id)
-    const current = found === 'applied' ? target.read() : undefined
+    const current = found === 'missing' ? undefined : bytes
     const wanted = operation.beforeDigest!
     // The restoration is an attempt like any other, recorded before it changes anything.
     const attempt = await journal.begin('restore:' + subject.attempt, [
       {
         id: operation.id,
         path,
-        ...(current ? { original: current, beforeDigest: operation.afterDigest } : {}),
+        ...(current ? { original: current, beforeDigest: await digest(current) } : {}),
         afterDigest: wanted
       }
     ])
-    const names = attempt.operations[0]!
-    const beside = path.slice(0, path.lastIndexOf('/') + 1) + names.aside
     let result: Restored['state'] = 'failed'
     let reason: string | null = null
-    let replaced: string | null = null
-    let renamed = false
+    let replaced = false
+    let begun = false
+    const step = (value: Step): void => {
+      begun = true
+      services.at?.(value, path)
+    }
     try {
       attempt.mark(operation.id, 'prepared')
       checkFilesystem(subject.root)
       if (!target.inPlace()) throw Error('moved')
       if (current) {
-        const outcome = target.replace(current, original, names, (step) => {
-          renamed ||= step !== 'staged'
-          services.at?.(step, path)
-        })
-        if (outcome !== 'changed') replaced = beside
+        const outcome = target.replace(current, original, step)
+        replaced = outcome !== 'changed'
         if (outcome === 'replaced') result = 'restored'
         else {
           result = outcome === 'changed' ? 'failed' : 'indeterminate'
           reason = outcome
         }
       } else {
-        // The copy the interrupted attempt set aside still holds the permissions.
-        const outcome = target.create(original, operation.aside, names.staged)
-        services.at?.('published', path)
+        const outcome = target.create(original, step)
         result = outcome === 'created' ? 'restored' : 'failed'
         reason = outcome === 'created' ? null : outcome
       }
@@ -294,17 +353,9 @@ export async function restore(
         reason = 'moved'
       }
     } catch (error) {
-      // What happened is asked of the disk. Any doubt is reported as uncertain.
-      let changed = true
-      try {
-        changed = current
-          ? renamed || target.has(names.aside)
-          : target.has(nameOf(path)) && (await digest(target.read([names.staged]))) === wanted
-      } catch {
-        changed = true
-      }
-      result = changed ? 'indeterminate' : 'failed'
-      replaced = changed && current ? beside : null
+      // Once the writing has begun, nothing is claimed about the file.
+      result = begun ? 'indeterminate' : 'failed'
+      replaced = begun && current !== undefined
       reason = (error as NodeJS.ErrnoException).code ?? (error as Error).message
     }
     keep = result === 'indeterminate'

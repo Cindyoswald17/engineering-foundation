@@ -34,18 +34,14 @@ just under 256 KiB to change and 3 MiB of documents beside them.
 
 | Scenario | Command | Median s | Slowest s | MiB |
 |---|---|---|---|---|
-| S1 | plan / apply / verify / restore | 0.74 / 1.06 / 0.71 / 0.45 | 0.77 / 1.10 / 0.72 / 0.48 | 177 |
-| S2 | plan / apply / verify / restore | 1.35 / 2.74 / 1.29 / 0.45 | 1.43 / 2.92 / 1.32 / 0.46 | 313 |
-| S3 | plan / apply / verify / restore | 6.15 / 16.48 / 5.78 / 0.48 | 6.18 / 17.29 / 6.03 / 0.50 | 569 |
-| S4 | plan / apply / verify / restore | 1.24 / 2.63 / 1.11 / 0.48 | 1.34 / 2.71 / 1.14 / 0.50 | 363 |
+| S1 | plan / apply / verify / restore | 0.71 / 1.10 / 0.71 / 0.44 | 0.75 / 1.19 / 0.76 / 0.46 | 175 |
+| S2 | plan / apply / verify / restore | 1.43 / 3.01 / 1.36 / 0.47 | 1.52 / 3.11 / 1.46 / 0.50 | 313 |
+| S3 | plan / apply / verify / restore | 6.36 / 17.79 / 6.15 / 0.49 | 6.75 / 18.36 / 6.27 / 0.52 | 558 |
+| S4 | plan / apply / verify / restore | 1.36 / 2.55 / 1.07 / 0.49 | 1.72 / 2.79 / 1.20 / 0.63 | 358 |
 
 These are results of one machine. They do not show a hard memory bound.
 
-## Known gap near the entry limit
+## Near the entry limit
 
-Each changed file leaves its original beside it, which is one more entry until a person removes it, and
-they add up over all the runs. Once a project reaches more than 10,000 entries this way, the reading
-stops at the limit: `apply` and `verify` answer "unknown" and exit 3, and a new `plan` is refused, even
-with changes still waiting, until kept copies are removed. `restore` still works, and keeps the content it
-replaced as one more entry per file. A project needs one free
-entry for every file that is to be changed.
+A changed file leaves nothing beside it: the original is in the record. While `apply` runs, each file has a
+`.eft-lock` next to it, which is removed at the end unless the outcome is uncertain.

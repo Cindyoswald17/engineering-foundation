@@ -4,6 +4,7 @@ import {
   closeSync,
   constants,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -42,17 +43,18 @@ export interface JournalOperation {
   readonly original?: Uint8Array
   readonly beforeDigest?: string
   readonly afterDigest: string
+  /** The bytes about to be written, kept so that a write that stopped half way is recognized. */
+  readonly intended?: Uint8Array
 }
 export interface Recorded {
   readonly id: string
   readonly path: string
   readonly beforeDigest: string | null
   readonly afterDigest: string
-  /** Names to use beside the target, recorded before any of them exists. */
-  readonly staged: string
-  readonly aside: string
   /** File in the attempt holding the original bytes. */
   readonly backup: string | null
+  /** File in the attempt holding the bytes about to be written. */
+  readonly planned: string | null
 }
 export interface Attempt {
   readonly id: string
@@ -77,6 +79,8 @@ export interface Stored {
   readonly operations: readonly (Recorded & { readonly state: OperationState })[]
   /** The kept bytes, refused unless they are still the ones recorded. */
   original(operationId: string): Promise<Uint8Array>
+  /** The bytes that were about to be written, or null when they were not kept. */
+  intended(operationId: string): Promise<Uint8Array | null>
   /** What was kept with the attempt when it began, refused if it has changed. */
   note(): Promise<string | null>
   /** The digest of the file now, 'absent' when no plain file is there, null when it cannot be read. */
@@ -108,6 +112,17 @@ function flush(directory: string): void {
   } finally {
     closeSync(handle)
   }
+}
+/** Stores a file that appears under its name only when it is whole, without overwriting. */
+function publish(path: string, content: string): void {
+  const partial = join(dirname(path), `.partial-${globalThis.crypto.randomUUID()}`)
+  store(partial, content)
+  try {
+    linkSync(partial, path)
+  } finally {
+    unlinkSync(partial)
+  }
+  flush(dirname(path))
 }
 /** Creates a private file that must not exist yet, and makes it durable. */
 function store(path: string, content: string | Uint8Array): void {
@@ -206,13 +221,6 @@ interface Intent extends Identity {
   readonly operations: readonly Recorded[]
   readonly noteDigest?: string
 }
-/** A plain name beside the target, of the form this module gives. */
-const beside = (path: string, name: unknown, kind: string): boolean =>
-  typeof name === 'string' &&
-  !name.includes('/') &&
-  name.startsWith(basename(path) + '.') &&
-  name.endsWith('.' + kind)
-
 /** Throws unless the intent and every event on disk are complete and well formed. */
 function load(directory: string): { intent: Intent; last: Map<string, OperationState>; next: number } {
   const intent = JSON.parse(readFileSync(join(directory, 'intent.json'), 'utf8')) as Intent
@@ -225,9 +233,7 @@ function load(directory: string): { intent: Intent; last: Map<string, OperationS
     !intent.operations.every(
       (o) =>
         typeof o?.id === 'string' &&
-        typeof o.path === 'string' &&
-        beside(o.path, o.staged, 'staged') &&
-        beside(o.path, o.aside, 'aside')
+        typeof o.path === 'string'
     )
   )
     throw Error('journal-damaged')
@@ -305,7 +311,7 @@ export function openJournal(
         if (next > 9999) throw Error('journal-full')
         const name = `event-${String(next).padStart(4, '0')}.json`
         try {
-          store(join(attempt, name), JSON.stringify({ id: operationId, state }))
+          publish(join(attempt, name), JSON.stringify({ id: operationId, state }))
           return
         } catch (error) {
           // Another attempt on the record took the number first.
@@ -334,6 +340,14 @@ export function openJournal(
           if (!found?.backup || !/^original-\d+$/u.test(found.backup)) throw Error('journal-no-original')
           const bytes = new Uint8Array(readFileSync(join(attempt, found.backup)))
           if ((await sha256(bytes)) !== found.beforeDigest) throw Error('journal-original-mismatch')
+          return bytes
+        },
+        async intended(operationId): Promise<Uint8Array | null> {
+          const found = intent.operations.find((o) => o.id === operationId)
+          if (!found?.planned) return null
+          if (!/^intended-\d+$/u.test(found.planned)) throw Error('journal-damaged')
+          const bytes = new Uint8Array(readFileSync(join(attempt, found.planned)))
+          if ((await sha256(bytes)) !== found.afterDigest) throw Error('journal-intended-mismatch')
           return bytes
         },
         async note(): Promise<string | null> {
@@ -367,10 +381,11 @@ export function openJournal(
     },
     async begin(planId, operations, note): Promise<Attempt> {
       // Everything is copied before the first wait, so that the checks hold for what is kept.
-      const wanted = operations.map(({ id, path, original, beforeDigest, afterDigest }) => ({
+      const wanted = operations.map(({ id, path, original, beforeDigest, afterDigest, intended }) => ({
         id,
         path,
         original: original && new Uint8Array(original),
+        intended: intended && new Uint8Array(intended),
         beforeDigest,
         afterDigest
       }))
@@ -384,20 +399,18 @@ export function openJournal(
       // What is kept has to be what the plan said would be replaced.
       for (const { original, beforeDigest } of wanted)
         if ((original && (await sha256(original))) !== beforeDigest) throw Error('journal-original-mismatch')
+      for (const { intended, afterDigest } of wanted)
+        if (intended && (await sha256(intended)) !== afterDigest) throw Error('journal-intended-mismatch')
       const id = globalThis.crypto.randomUUID()
       const attempt = join(journal, id)
-      const recorded = wanted.map((operation, index): Recorded => {
-        const name = basename(operation.path)
-        return {
-          id: operation.id,
-          path: operation.path,
-          beforeDigest: operation.beforeDigest ?? null,
-          afterDigest: operation.afterDigest,
-          staged: `${name}.${id}.staged`,
-          aside: `${name}.${id}.aside`,
-          backup: operation.original ? `original-${index}` : null
-        }
-      })
+      const recorded = wanted.map((operation, index): Recorded => ({
+        id: operation.id,
+        path: operation.path,
+        beforeDigest: operation.beforeDigest ?? null,
+        afterDigest: operation.afterDigest,
+        backup: operation.original ? `original-${index}` : null,
+        planned: operation.intended ? `intended-${index}` : null
+      }))
       // No waiting from here on.
       stillOutside()
       // Putting back needs room more than the applied attempt needs its earlier reading.
@@ -406,8 +419,10 @@ export function openJournal(
       mkdirSync(attempt, { mode: 0o700 })
       try {
         flush(journal)
-        for (const [index, { original }] of wanted.entries())
+        for (const [index, { original, intended }] of wanted.entries()) {
           if (original) store(join(attempt, `original-${index}`), original)
+          if (intended) store(join(attempt, `intended-${index}`), intended)
+        }
         // Written last: an intent on disk means the originals it names are there.
         const intent: Intent = {
           ...identity(project),
