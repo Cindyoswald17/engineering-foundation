@@ -73,6 +73,27 @@ the root, main, revision and time. The caller owns authenticity. An earlier
 unprotected branch and a successful historical check can coexist. No live
 branch query or certification occurs.
 
+## Reading exercise: missing evidence is not failure
+
+Work through one existing fixture by inspection:
+`tests/m4/verification.test.ts`, "required check cannot be invented from
+workflow, CODEOWNERS or local data". The synthetic tree contains a workflow
+file, a `CODEOWNERS` file and a local `security-report.json` claiming the
+branch is protected.
+
+| Question | Answer from the fixture |
+|---|---|
+| What evidence is present? | Local workflow, ownership and report files only. |
+| What does the assessment conclude? | `availability: unknown`, `assurance: unknown`. |
+| Which limitation is recorded? | `remote-obligation-unknown`. |
+| What must you not conclude? | That required checks are absent, failing, or satisfied. |
+
+The current obligation lives in remote branch settings, which passive local
+inspection cannot observe. `unknown` therefore means "not observable here",
+not "the control failed" and not "the control is missing". Only a trusted
+historical branch observation can add external-state evidence, and even then
+policy compliance stays unknown.
+
 ## Safety and coverage
 
 The [M3 reader](PROJECT-DISCOVERY.md) requires a stable canonical Linux tree
