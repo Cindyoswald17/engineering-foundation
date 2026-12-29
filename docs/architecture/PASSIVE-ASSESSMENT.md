@@ -83,7 +83,7 @@ branch is protected.
 
 | Question | Answer from the fixture |
 |---|---|
-| What evidence is present? | Local workflow, ownership and report files only. |
+| What evidence is present? | `.github/workflows` (`local-check-declarations`), `.github/workflows/ci.yml` (`workflow`) and `CODEOWNERS` (`procedural-document`) only. `security-report.json` is in the tree but is not evidence for `verification.required-checks`; only `verification.security` reads it. |
 | What does the assessment conclude? | `availability: unknown`, `assurance: unknown`. |
 | Which limitation is recorded? | `remote-obligation-unknown`. |
 | What must you not conclude? | That required checks are absent, failing, or satisfied. |
@@ -92,7 +92,11 @@ The current obligation lives in remote branch settings, which passive local
 inspection cannot observe. `unknown` therefore means "not observable here",
 not "the control failed" and not "the control is missing". Only a trusted
 historical branch observation can add external-state evidence, and even then
-policy compliance stays unknown.
+the assessment's `policyCompliance` field and the default plan stay unknown.
+That limit does not cover every policy evaluation: with a matching
+`ProtectionSnapshot` showing an unprotected branch with no required checks,
+`createPolicyEvaluator` can report `noncompliant` for the retrospective
+negative decision; see [POLICY-PLANNING.md](POLICY-PLANNING.md).
 
 ## Safety and coverage
 
