@@ -1,4 +1,30 @@
-# Foundation Assessment · Community Edition 0.1.0
+# Foundation Assessment · Community Edition 0.2.0
+
+Source candidate for local validation. Use the revision, tree and archive digest recorded in the candidate record. No official release has been approved. Project approvals apply to official project actions only. Recipients retain all rights granted by the applicable licenses.
+
+## Added
+
+- [Maturity report](MATURITY-REPORT.md): `report` summarizes an audit of the whole workspace on one page, with what to do next.
+- Projects of other ecosystems (.NET, Go, JVM, PHP, Python, Ruby and Rust) are recognized by their manifests. The manifests are not opened and no control is specific to these languages.
+- **Experimental** [safe apply](architecture/SAFE-APPLY.md): `setup plan`, `apply`, `verify`, `restore` and `clean`. It adds `strict` (TypeScript 5) or `strictTemplates` (Angular 17 to 21) to a disposable copy on Linux ext4, after a typed confirmation. `setup plan` and `setup verify` have their own JSON format, `urn:eft:setup:v1`. `setup` exits 0 when done, 1 when refused with nothing changed, 2 on wrong usage and 3 when something is incomplete or uncertain, which includes a `verify` that is not met.
+
+## Changed
+
+Circular dependencies are now answered on projects that import packages, so `audit` results can differ from 0.1.0 on the same tree. `detect`, `audit` and `plan` also list the projects and technologies of other ecosystems, so a tree that was not recognized can now be a workspace, with the limitation `ecosystem-project-limit` when there are too many. Directories such as `vendor`, `target`, `bin`, `obj`, `venv`, `.venv` and `.gradle` beside a matching manifest, and Python tool caches anywhere, are no longer read, JavaScript and TypeScript files inside them included. The report format, `urn:eft:report:v1`, and the Community policy version, 0.1.0, are unchanged.
+
+## Security
+
+`detect`, `audit`, `plan`, `report` and `setup plan` write nothing to the project, and the passive commands do not load the code that changes a project. `apply` and `restore` change files only in a directory marked as a disposable copy, and keep their record in the folder given, outside it. `apply`, `restore` and `clean` ask a person and refuse to run in CI. The record folder keeps original files without encryption until `clean` deletes them. Target scripts and dynamic configurations stay inert.
+
+## Known limitations
+
+`setup` is experimental. A file is written in place: an edit another program saves at that instant is lost, and a stop during the write leaves the file half written until its `.eft-lock` file is removed and `restore` runs. Nothing checks that the project still compiles after a change. Power loss, other kernels and other filesystems were not exercised. Native Windows and macOS are unsupported. The limitations listed for 0.1.0 still apply, except that changes can now be made through `setup`.
+
+## Compatibility
+
+Preserve CLI options, exit codes, stream separation, v1 contracts and schemas, capability and policy identifiers and supported public interfaces. Incompatible changes require an explicit owner decision, migration guidance and a deprecation plan.
+
+# 0.1.0
 
 Source candidate for local validation. Use the revision, tree and archive digest recorded in the candidate PR. No official release has been approved. Project approvals apply to official project actions only. Recipients retain all rights granted by the applicable licenses.
 
@@ -25,7 +51,3 @@ Use a stable Linux tree with readable procfs and a trusted Node installation. Ta
 The [tested samples](testing/COMPATIBILITY-MATRIX.md) cover selected Angular 17–21 combinations. They do not establish universal compatibility. Native Windows and macOS inspection is unsupported. Links, incomplete version information, dynamic settings and bounded static analysis can produce partial results. No hard resource isolation, snapshot guarantee or complete secret detection. A past check cannot establish current branch protection. No automated remediation or compliance gate.
 
 For help, see [troubleshooting](architecture/CLI.md#troubleshooting). Report the candidate digest, platform, Node version, command, exit status and sanitized diagnostic through the authorized project channel. Avoid sharing raw reports or target sources. Contract changes require explicit review. No support SLA is implied.
-
-## Unreleased
-
-Community contribution guides and verification changes are under review. No public release, version bump or new product command. Preserve CLI options, exit codes, stream separation, v1 contracts and schemas, capability and policy identifiers and supported public interfaces. Incompatible changes require an explicit owner decision, migration guidance and a deprecation plan.
